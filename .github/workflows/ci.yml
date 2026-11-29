@@ -80,7 +80,8 @@ jobs:
   # Dependency program (AndyFooBlah/andy-private-docs#57, deps/POLICY.md there).
   # Same block in every repo. A Dependabot PR (or a deps-fixer PR) that passes
   # the jobs above is merged and, if the app is deployed, redeployed. One that
-  # fails is handed to deps-fixer.yml. Tier and deploy workflow are set below.
+  # fails, or passes but conflicts with the base branch, is handed to
+  # deps-fixer.yml. Tier and deploy workflow are set below.
   # ---------------------------------------------------------------------------
   deps-merge:
     name: deps / merge
@@ -140,9 +141,23 @@ jobs:
           fi
 
           if ! gh pr merge "$PR" --squash --delete-branch --match-head-commit "$sha"; then
-            echo "::warning::merge failed (likely a conflict with another update); asking Dependabot to rebase"
-            [[ "$author" == *dependabot* ]] && gh pr comment "$PR" --body "@dependabot rebase"
-            exit 0
+            # Usually another update merged first and this PR now conflicts with $base:
+            # deps-fixer merges $base in, resolves the conflicts and re-runs CI. (Asking
+            # Dependabot to rebase does not work: it ignores commands from this bot.)
+            state=OPEN; mergeable=UNKNOWN
+            for _ in 1 2 3 4 5 6; do
+              read -r state mergeable < <(gh pr view "$PR" --json state,mergeable --jq '"\(.state) \(.mergeable)"')
+              if [ "$state" != OPEN ] || [ "$mergeable" != UNKNOWN ]; then break; fi
+              sleep 5
+            done
+            [ "$state" = OPEN ] || { echo "PR #$PR is $state now"; exit 0; }
+            if [ "$mergeable" = CONFLICTING ]; then
+              echo "::warning::PR #$PR conflicts with $base; handing it to deps-fixer"
+              gh workflow run deps-fixer.yml --ref "${{ github.event.repository.default_branch }}" -f pr="$PR"
+              exit 0
+            fi
+            echo "::error::merge failed and GitHub does not report a conflict (mergeable: $mergeable); see the error above"
+            exit 1
           fi
           if [ "$security" = yes ] && [ "$DEPS_TIER" = high ]; then
             gh pr comment "$PR" --body "@$OWNER security update merged on green CI (high-security repo; review after the fact if you want): $title"

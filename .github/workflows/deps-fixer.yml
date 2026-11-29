@@ -1,8 +1,10 @@
 # Dependency program (AndyFooBlah/andy-private-docs#57, deps/POLICY.md there).
 # Same file in every repo. Claude fixes a Dependabot PR whose CI failed, pushes
 # the fix to the PR branch and re-runs CI (whose deps-merge job then merges it).
-# The daily run also sweeps for red Dependabot PRs and for open alerts that have
-# no PR, and opens a deps/fix-* PR for those.
+# A Dependabot PR that passes CI but conflicts with the base branch gets the same
+# treatment: the base is merged in, Claude resolves the conflicts and CI re-runs.
+# The daily run also sweeps for red or conflicting Dependabot PRs and for open
+# alerts that have no PR, and opens a deps/fix-* PR for those.
 name: deps-fixer
 
 on:
@@ -36,7 +38,8 @@ env:
   GH_REPO: ${{ github.repository }}
   OWNER: AndyFooBlah
   CI_WORKFLOW: ci.yml
-  MAX_ATTEMPTS: "2"
+  MAX_ATTEMPTS: "2"            # fixes of a PR whose CI failed
+  MAX_CONFLICT_ATTEMPTS: "3"   # merges of the base into a green PR that conflicts
 
 jobs:
   pick:
@@ -67,23 +70,30 @@ jobs:
           if [ -n "$INPUT_PR" ]; then
             echo "prs=[$INPUT_PR]" >> "$GITHUB_OUTPUT"; echo "alerts=" >> "$GITHUB_OUTPUT"; exit 0
           fi
-          # Red Dependabot / deps-fixer PRs (at most 3 a day). Skip PRs given up on or
-          # green and waiting for owner review, and ignore failed deps/* jobs: a failed
-          # merge (token, conflict) is not something code changes fix. Every open PR
-          # gets a line in the log, so a run that fixes nothing still shows what it saw.
-          open=$(gh pr list --state open --limit 100 --json number,title,author,headRefName,labels,statusCheckRollup)
+          # Red Dependabot / deps-fixer PRs, and green ones that conflict with the base
+          # (at most 3 a day). Skip PRs given up on or waiting for owner review, and
+          # ignore failed deps/* jobs: a failed merge is not something code changes fix
+          # (a merge that failed on a conflict shows up here as CONFLICTING). Every open
+          # PR gets a line in the log, so a run that fixes nothing still shows what it saw.
+          fields=number,title,author,headRefName,labels,statusCheckRollup,mergeable
+          open=$(gh pr list --state open --limit 100 --json "$fields")
+          # GitHub works out mergeability lazily; UNKNOWN means "ask again shortly".
+          if jq -e 'any(.[]; .mergeable == "UNKNOWN")' <<<"$open" >/dev/null; then
+            sleep 20; open=$(gh pr list --state open --limit 100 --json "$fields")
+          fi
           seen=$(jq -c '
             [.[] | [.labels[].name] as $labels
                  | [.statusCheckRollup[]? | select(.conclusion=="FAILURE" and ((.name // "")|startswith("deps /")|not)) | .name] as $red
-                 | {number, head: .headRefName, checks: (.statusCheckRollup | length), red: $red,
+                 | {number, head: .headRefName, checks: (.statusCheckRollup | length), red: $red, mergeable: (.mergeable // "UNKNOWN"),
                     verdict: (if ((.author.login|test("dependabot")) or (.headRefName|startswith("deps/fix-"))) | not then "skip, not a dependency PR"
                               elif $labels | index("deps-gave-up") then "skip, deps-gave-up"
                               elif $labels | index("needs-owner-review") then "skip, needs-owner-review"
-                              elif ($red | length) == 0 then "skip, no failed CI job"
-                              else "fix" end)}]' <<<"$open")
+                              elif ($red | length) > 0 then "fix"
+                              elif .mergeable == "CONFLICTING" then "fix, conflicts with base"
+                              else "skip, no failed CI job and no conflict" end)}]' <<<"$open")
           echo "Open PRs evaluated: $(jq length <<<"$seen")"
-          jq -r '.[] | "  #\(.number) \(.head): \(.checks) checks, failed: \(if .red == [] then "none" else .red | join(", ") end) -> \(.verdict)"' <<<"$seen"
-          prs=$(jq -c '[.[] | select(.verdict == "fix") | .number][:3]' <<<"$seen")
+          jq -r '.[] | "  #\(.number) \(.head): \(.checks) checks, failed: \(if .red == [] then "none" else .red | join(", ") end), \(.mergeable | ascii_downcase) -> \(.verdict)"' <<<"$seen"
+          prs=$(jq -c '[.[] | select(.verdict | startswith("fix")) | .number][:3]' <<<"$seen")
           echo "prs=$prs" >> "$GITHUB_OUTPUT"
           # Open alerts with a patched version and no open PR naming the package.
           alerts=""
@@ -130,28 +140,48 @@ jobs:
         run: |
           set -euo pipefail
           info=$(gh pr view ${{ matrix.pr }} --json title,headRefName,labels,headRefOid,baseRefName)
-          n=$(jq '[.labels[].name | select(startswith("deps-fix-attempt"))] | length' <<<"$info")
+          head=$(jq -r .headRefOid <<<"$info"); base=$(jq -r .baseRefName <<<"$info")
+          # Fix mode when the latest CI run on the PR's head failed in a job other than
+          # deps/*. Otherwise CI passed (or never ran) and the PR is here because it
+          # conflicts with the base: conflict mode. The modes count attempts separately.
+          read -r run concl < <(gh run list --workflow "$CI_WORKFLOW" --commit "$head" --json databaseId,status,conclusion \
+            --jq '[.[] | select(.status == "completed")][0] // {} | "\(.databaseId // "-") \(.conclusion // "-")"')
+          red=0
+          if [ "$concl" = failure ]; then
+            red=$(gh run view "$run" --json jobs --jq '[.jobs[] | select(.conclusion == "failure" and (.name | startswith("deps /") | not))] | length')
+          fi
+          if [ "$red" -gt 0 ]; then
+            mode=fix; label=deps-fix-attempt; max=$MAX_ATTEMPTS; still="CI still fails"
+          else
+            mode=conflict; label=deps-conflict-attempt; max=$MAX_CONFLICT_ATTEMPTS; still="it still conflicts with $base"; run=-
+          fi
+          n=$(jq --arg p "$label" '[.labels[].name | select(startswith($p))] | length' <<<"$info")
           { echo "title=$(jq -r .title <<<"$info")"
             echo "branch=$(jq -r .headRefName <<<"$info")"
-            echo "base=$(jq -r .baseRefName <<<"$info")"
-            echo "head=$(jq -r .headRefOid <<<"$info")"
+            echo "base=$base"; echo "head=$head"; echo "failed_run=$run"
+            echo "mode=$mode"; echo "label=$label"; echo "max=$max"; echo "still=$still"
             echo "attempts=$n"; echo "next=$((n + 1))"; } >> "$GITHUB_OUTPUT"
+          echo "PR #${{ matrix.pr }}: $mode mode, $n earlier $label run(s), at most $max"
       - name: Give up after too many attempts
-        if: steps.pr.outputs.attempts >= env.MAX_ATTEMPTS
+        if: steps.pr.outputs.attempts >= steps.pr.outputs.max
+        env:
+          MAX: ${{ steps.pr.outputs.max }}
+          STILL: ${{ steps.pr.outputs.still }}
         run: |
-          gh label create deps-gave-up --color B60205 --description "deps-fixer could not make CI pass" --force >/dev/null
+          gh label create deps-gave-up --color B60205 --description "deps-fixer could not get this PR merged" --force >/dev/null
           gh pr edit ${{ matrix.pr }} --add-label deps-gave-up --add-assignee "$OWNER"
-          gh pr comment ${{ matrix.pr }} --body "@$OWNER deps-fixer tried $MAX_ATTEMPTS times and CI still fails. Needs a person."
+          gh pr comment ${{ matrix.pr }} --body "@$OWNER deps-fixer tried $MAX times and $STILL. Needs a person."
       # The toolchain is set up here, on the default branch's tree. After the merge
       # below, package.json can hold conflict markers, and setup actions that parse it
       # (pnpm/action-setup, setup-node) then fail before Claude ever sees the conflict.
       - uses: ./.github/actions/deps-toolchain
-        if: steps.pr.outputs.attempts < env.MAX_ATTEMPTS
+        if: steps.pr.outputs.attempts < steps.pr.outputs.max
       - name: Check out the PR and merge the base
         id: co
-        if: steps.pr.outputs.attempts < env.MAX_ATTEMPTS
+        if: steps.pr.outputs.attempts < steps.pr.outputs.max
         env:
           BASE: ${{ steps.pr.outputs.base }}
+          FAILED_RUN: ${{ steps.pr.outputs.failed_run }}
         run: |
           set -euo pipefail
           gh pr checkout ${{ matrix.pr }}
@@ -160,15 +190,21 @@ jobs:
           # base in first. Conflicts are left in the tree for Claude to resolve.
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          conflicts=0
           if ! git merge -q --no-edit "origin/$BASE" >/dev/null 2>&1; then
             git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+            conflicts=$(grep -c . "$RUNNER_TEMP/conflicts.txt" || true)
             echo "Merge of $BASE conflicts in: $(tr '\n' ' ' < "$RUNNER_TEMP/conflicts.txt")"
           fi
-          run=$(gh run list --workflow "$CI_WORKFLOW" --commit "${{ steps.pr.outputs.head }}" --json databaseId,conclusion \
-                --jq '[.[] | select(.conclusion=="failure")][0].databaseId // empty')
-          { [ -n "$run" ] && gh run view "$run" --log-failed | tail -400 || echo "(no failed CI log found)"; } > "$RUNNER_TEMP/ci-failure.log"
+          echo "conflicts=$conflicts" >> "$GITHUB_OUTPUT"
+          if [ "$FAILED_RUN" = - ]; then
+            echo "(CI did not fail on this PR: it passed or has not run. The problem is the conflict with $BASE.)" > "$RUNNER_TEMP/ci-failure.log"
+          else
+            { gh run view "$FAILED_RUN" --log-failed | tail -400 || echo "(no failed CI log found)"; } > "$RUNNER_TEMP/ci-failure.log"
+          fi
       - name: Claude fixes the PR
-        if: steps.pr.outputs.attempts < env.MAX_ATTEMPTS
+        # A green PR whose base merged in cleanly needs no Claude: the merge is pushed and CI re-runs.
+        if: steps.pr.outputs.attempts < steps.pr.outputs.max && (steps.pr.outputs.mode == 'fix' || steps.co.outputs.conflicts != '0')
         uses: anthropics/claude-code-action@e5812cd75691ca7bbfc57c0ecf4441db3a1ab7dd # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -176,9 +212,9 @@ jobs:
           allowed_bots: github-actions
           claude_args: --max-turns 80 --allowedTools "Bash,Read,Edit,Write,Glob,Grep"
           prompt: |
-            You are fixing dependency-update PR #${{ matrix.pr }} ("${{ steps.pr.outputs.title }}") in this repository so that CI passes.
+            You are fixing dependency-update PR #${{ matrix.pr }} ("${{ steps.pr.outputs.title }}") in this repository so that it can merge: CI must pass and the branch must not conflict with ${{ steps.pr.outputs.base }}.
             The PR branch is checked out. CI is defined in .github/workflows/${{ env.CI_WORKFLOW }}; read it for the exact install, build and test commands, and run them yourself.
-            The failing CI log is at ${{ runner.temp }}/ci-failure.log.
+            ${{ runner.temp }}/ci-failure.log holds the failing CI log, or says that CI did not fail. In that case the merge conflicts below are the only problem, and running the CI commands confirms your resolution.
             The workflow has already merged the base branch (${{ steps.pr.outputs.base }}) into the PR branch, so you are fixing against current ${{ steps.pr.outputs.base }}. If ${{ runner.temp }}/conflicts.txt exists, it lists files with merge conflicts: resolve those first, keeping the PR's dependency update and the base branch's other changes. For a lockfile, take the base branch's version and re-run the package manager so it applies the PR's update. Do not run `git commit` or `git merge --abort`.
 
             Rules:
@@ -189,14 +225,28 @@ jobs:
             - Append one line to the project journal (JOURNAL.md in the root, or docs/journal.md if that is the journal): `- <UTC timestamp like 2026-11-08T18:05Z> [step] deps-fixer: <what broke and what you changed> (PR #${{ matrix.pr }}).`
             - Leave your changes uncommitted; the workflow commits and pushes them.
       - name: Commit, push, re-run CI
-        if: steps.pr.outputs.attempts < env.MAX_ATTEMPTS
+        if: steps.pr.outputs.attempts < steps.pr.outputs.max
+        env:
+          ATTEMPT: ${{ steps.pr.outputs.label }}-${{ steps.pr.outputs.next }}
+          MODE: ${{ steps.pr.outputs.mode }}
+          BASE: ${{ steps.pr.outputs.base }}
+          BRANCH: ${{ steps.pr.outputs.branch }}
         run: |
           set -euo pipefail
-          gh label create deps-fix-attempt-${{ steps.pr.outputs.next }} --color FBCA04 --force >/dev/null
-          gh pr edit ${{ matrix.pr }} --add-label deps-fix-attempt-${{ steps.pr.outputs.next }}
+          gh label create "$ATTEMPT" --color FBCA04 --force >/dev/null
+          gh pr edit ${{ matrix.pr }} --add-label "$ATTEMPT"
+          unchanged=no
+          [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "${{ steps.co.outputs.orig }}" ] && unchanged=yes
+          # A green "conflicting" PR that already contains the base: GitHub's answer was
+          # stale. Re-run CI so its deps-merge job tries the merge again.
+          if [ "$MODE" = conflict ] && [ "$unchanged" = yes ] && [ ! -f "$RUNNER_TEMP/fixer-giveup.md" ]; then
+            echo "The branch already contains $BASE; re-running CI so deps-merge retries the merge"
+            gh workflow run "$CI_WORKFLOW" --ref "$BRANCH" -f pr=${{ matrix.pr }}
+            exit 0
+          fi
           # Nothing to push only if Claude changed nothing and the base merged in as a no-op.
-          if [ -f "$RUNNER_TEMP/fixer-giveup.md" ] || { [ -z "$(git status --porcelain)" ] && [ "$(git rev-parse HEAD)" = "${{ steps.co.outputs.orig }}" ]; }; then
-            gh label create deps-gave-up --color B60205 --description "deps-fixer could not make CI pass" --force >/dev/null
+          if [ -f "$RUNNER_TEMP/fixer-giveup.md" ] || [ "$unchanged" = yes ]; then
+            gh label create deps-gave-up --color B60205 --description "deps-fixer could not get this PR merged" --force >/dev/null
             gh pr edit ${{ matrix.pr }} --add-label deps-gave-up --add-assignee "$OWNER"
             { echo "@$OWNER deps-fixer could not fix this update."; echo; cat "$RUNNER_TEMP/fixer-giveup.md" 2>/dev/null || echo "(Claude made no changes.)"; } \
               | gh pr comment ${{ matrix.pr }} --body-file -
@@ -218,12 +268,26 @@ jobs:
           Assisted by Claude.
           EOF
           fi
-          git push -q origin HEAD:${{ steps.pr.outputs.branch }}
-          gh workflow run "$CI_WORKFLOW" --ref "${{ steps.pr.outputs.branch }}" -f pr=${{ matrix.pr }}
+          # The workflow token cannot push changes to .github/workflows. A merge of the
+          # base brings some in when the base's workflows changed after the PR branch
+          # was cut (as after a change to this program); that needs a person.
+          if ! out=$(git push -q origin "HEAD:$BRANCH" 2>&1); then
+            echo "$out"
+            if grep -q "refusing to allow a GitHub App to create or update workflow" <<<"$out"; then
+              gh label create deps-gave-up --color B60205 --description "deps-fixer could not get this PR merged" --force >/dev/null
+              gh pr edit ${{ matrix.pr }} --add-label deps-gave-up --add-assignee "$OWNER"
+              gh pr comment ${{ matrix.pr }} --body "@$OWNER deps-fixer merged $BASE into this PR, but $BASE changed files under .github/workflows after this branch was created, and GitHub does not let the workflow token push workflow changes. Merge $BASE into the branch yourself, or comment \`@dependabot recreate\`."
+              exit 0
+            fi
+            exit 1
+          fi
+          gh workflow run "$CI_WORKFLOW" --ref "$BRANCH" -f pr=${{ matrix.pr }}
       - name: Record a failed run on the PR
         if: failure()
         env:
           NEXT: ${{ steps.pr.outputs.next }}
+          LABEL: ${{ steps.pr.outputs.label }}
+          MAX: ${{ steps.pr.outputs.max }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
@@ -231,15 +295,15 @@ jobs:
           [ -n "$NEXT" ] || { echo "The PR could not be read, so there is nothing to label"; exit 0; }
           # Count the failure as an attempt. Without this a PR that breaks the fixer
           # before the commit step is retried every day and never handed to a person.
-          gh label create "deps-fix-attempt-$NEXT" --color FBCA04 --force >/dev/null
+          gh label create "$LABEL-$NEXT" --color FBCA04 --force >/dev/null
           gh label create deps-fixer-error --color D93F0B --description "A deps-fixer run failed on this PR" --force >/dev/null
-          gh pr edit ${{ matrix.pr }} --add-label "deps-fix-attempt-$NEXT" --add-label deps-fixer-error
-          if [ "$NEXT" -ge "$MAX_ATTEMPTS" ]; then
-            gh label create deps-gave-up --color B60205 --description "deps-fixer could not make CI pass" --force >/dev/null
+          gh pr edit ${{ matrix.pr }} --add-label "$LABEL-$NEXT" --add-label deps-fixer-error
+          if [ "$NEXT" -ge "$MAX" ]; then
+            gh label create deps-gave-up --color B60205 --description "deps-fixer could not get this PR merged" --force >/dev/null
             gh pr edit ${{ matrix.pr }} --add-label deps-gave-up --add-assignee "$OWNER"
-            gh pr comment ${{ matrix.pr }} --body "@$OWNER a deps-fixer run failed on this PR (attempt $NEXT of $MAX_ATTEMPTS): $RUN_URL. Needs a person."
+            gh pr comment ${{ matrix.pr }} --body "@$OWNER a deps-fixer run failed on this PR (attempt $NEXT of $MAX): $RUN_URL. Needs a person."
           else
-            gh pr comment ${{ matrix.pr }} --body "A deps-fixer run failed on this PR (attempt $NEXT of $MAX_ATTEMPTS): $RUN_URL. The next daily sweep tries again."
+            gh pr comment ${{ matrix.pr }} --body "A deps-fixer run failed on this PR (attempt $NEXT of $MAX): $RUN_URL. The next daily sweep tries again."
           fi
 
   fix-alerts:
