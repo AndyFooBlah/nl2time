@@ -205,7 +205,7 @@ jobs:
       - name: Claude fixes the PR
         # A green PR whose base merged in cleanly needs no Claude: the merge is pushed and CI re-runs.
         if: steps.pr.outputs.attempts < steps.pr.outputs.max && (steps.pr.outputs.mode == 'fix' || steps.co.outputs.conflicts != '0')
-        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
+        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
@@ -319,7 +319,7 @@ jobs:
           ALERTS: ${{ needs.pick.outputs.alerts }}
         run: jq -r . <<<"$ALERTS" > "$RUNNER_TEMP/alerts.txt"; cat "$RUNNER_TEMP/alerts.txt"
       - name: Claude upgrades the vulnerable packages
-        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1
+        uses: anthropics/claude-code-action@9f8ede8e419ef9c96137a6e6da7e943d25a08412 # v1
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ github.token }}
